@@ -39,6 +39,17 @@ type ParsedProxy struct {
 	Secret      string `json:"secret,omitempty"`
 	Remark      string `json:"remark,omitempty"`
 	RawURI      string `json:"rawUri"`
+	// Fingerprint is the uTLS client fingerprint (fp param), e.g. chrome,
+	// firefox, safari. Reality servers may reject mismatched fingerprints.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// HostHeader is the HTTP host header for ws/xhttp transports (host param),
+	// which often differs from the TLS SNI.
+	HostHeader string `json:"hostHeader,omitempty"`
+	// Cipher is the vmess security cipher (scy field), e.g. auto,
+	// aes-128-gcm, chacha20-poly1305.
+	Cipher string `json:"cipher,omitempty"`
+	// ALPN is the comma-separated alpn param, e.g. "h2,http/1.1".
+	ALPN string `json:"alpn,omitempty"`
 }
 
 type TestResult struct {
@@ -205,18 +216,21 @@ func parseVLESS(u *url.URL, raw, remark string) *ParsedProxy {
 
 	q := u.Query()
 	p := &ParsedProxy{
-		Protocol:  "vless",
-		Host:      host,
-		Port:      port,
-		UUID:      strings.TrimPrefix(u.User.String(), ":"),
-		Flow:      q.Get("flow"),
-		Security:  q.Get("security"),
-		Network:   q.Get("type"),
-		SNI:       q.Get("sni"),
-		PublicKey: q.Get("pbk"),
-		ShortID:   q.Get("sid"),
-		Path:      q.Get("path"),
-		Remark:    remark,
+		Protocol:    "vless",
+		Host:        host,
+		Port:        port,
+		UUID:        strings.TrimPrefix(u.User.String(), ":"),
+		Flow:        q.Get("flow"),
+		Security:    q.Get("security"),
+		Network:     q.Get("type"),
+		SNI:         q.Get("sni"),
+		PublicKey:   q.Get("pbk"),
+		ShortID:     q.Get("sid"),
+		Path:        q.Get("path"),
+		Remark:      remark,
+		Fingerprint: q.Get("fp"),
+		HostHeader:  q.Get("host"),
+		ALPN:        q.Get("alpn"),
 	}
 	if p.Security == "" {
 		p.Security = "none"
@@ -264,6 +278,7 @@ func parseVMess(u *url.URL, raw, remark string) *ParsedProxy {
 		TLS  string      `json:"tls"`
 		Path string      `json:"path"`
 		Scy  string      `json:"scy"`
+		Alpn string      `json:"alpn"`
 	}
 
 	rawConfig := raw
@@ -300,15 +315,18 @@ func parseVMess(u *url.URL, raw, remark string) *ParsedProxy {
 	}
 
 	p := &ParsedProxy{
-		Protocol: "vmess",
-		Host:     host,
-		Port:     port,
-		UUID:     vmessConfig.ID,
-		Security: security,
-		Network:  vmessConfig.Net,
-		SNI:      sni,
-		Path:     vmessConfig.Path,
-		Remark:   remark2,
+		Protocol:    "vmess",
+		Host:        host,
+		Port:        port,
+		UUID:        vmessConfig.ID,
+		Security:    security,
+		Network:     vmessConfig.Net,
+		SNI:         sni,
+		Path:        vmessConfig.Path,
+		Remark:      remark2,
+		HostHeader:  vmessConfig.Host,
+		Cipher:      vmessConfig.Scy,
+		ALPN:        vmessConfig.Alpn,
 	}
 	if p.Network == "" {
 		p.Network = "tcp"
@@ -485,7 +503,39 @@ func isXraySupported(p ParsedProxy) bool {
 	return false
 }
 
-func buildXrayConfig(p ParsedProxy, socksPort int) map[string]interface{} {
+var (
+	xrayVersionOnce sync.Once
+	xrayMajorCached = -1
+)
+
+// xrayMajorVersion returns the major version of the xray binary, or -1 when
+// it cannot be determined. Xray 26 removed the nested settings.vnext /
+// settings.servers outbound format, so the config shape depends on it.
+func xrayMajorVersion(xrayBin string) int {
+	xrayVersionOnce.Do(func() {
+		out, err := exec.Command(xrayBin, "version").Output()
+		if err != nil {
+			return
+		}
+		fields := strings.Fields(string(out))
+		if len(fields) >= 2 && fields[0] == "Xray" {
+			if n, err := strconv.Atoi(strings.SplitN(fields[1], ".", 2)[0]); err == nil {
+				xrayMajorCached = n
+			}
+		}
+	})
+	return xrayMajorCached
+}
+
+// xrayNeedsFlatFormat reports whether the xray binary requires the flat
+// outbound settings format (Xray 26+). Unknown versions are assumed modern
+// since CI installs the latest release.
+func xrayNeedsFlatFormat(xrayBin string) bool {
+	major := xrayMajorVersion(xrayBin)
+	return major >= 26 || major < 0
+}
+
+func buildXrayConfig(p ParsedProxy, socksPort int, flat bool) map[string]interface{} {
 	inbound := map[string]interface{}{
 		"port":     socksPort,
 		"listen":   "127.0.0.1",
@@ -498,13 +548,52 @@ func buildXrayConfig(p ParsedProxy, socksPort int) map[string]interface{} {
 
 	return map[string]interface{}{
 		"inbounds":  []map[string]interface{}{inbound},
-		"outbounds": []map[string]interface{}{buildXrayOutbound(p)},
+		"outbounds": []map[string]interface{}{buildXrayOutbound(p, flat)},
 		"log":       map[string]interface{}{"loglevel": "error"},
 	}
 }
 
-func buildXrayOutbound(p ParsedProxy) map[string]interface{} {
+func buildXrayOutbound(p ParsedProxy, flat bool) map[string]interface{} {
 	streamSettings := buildXrayStreamSettings(p)
+
+	if flat {
+		// Xray 26+ flat format: address/port/credentials directly in settings.
+		settings := map[string]interface{}{
+			"address": p.Host,
+			"port":    p.Port,
+		}
+		switch p.Protocol {
+		case "vless":
+			settings["id"] = p.UUID
+			settings["encryption"] = "none"
+			if p.Flow != "" {
+				settings["flow"] = p.Flow
+			}
+		case "vmess":
+			settings["id"] = p.UUID
+			cipher := p.Cipher
+			if cipher == "" {
+				cipher = "auto"
+			}
+			settings["security"] = cipher
+		case "trojan":
+			settings["password"] = p.Password
+		case "shadowsocks":
+			method := p.Method
+			if method == "" {
+				method = "aes-256-gcm"
+			}
+			settings["method"] = method
+			settings["password"] = p.Password
+		default:
+			return nil
+		}
+		return map[string]interface{}{
+			"protocol":       p.Protocol,
+			"settings":       settings,
+			"streamSettings": streamSettings,
+		}
+	}
 
 	switch p.Protocol {
 	case "vless":
@@ -584,7 +673,8 @@ func buildXrayOutbound(p ParsedProxy) map[string]interface{} {
 
 func buildXrayStreamSettings(p ParsedProxy) map[string]interface{} {
 	network := p.Network
-	if network == "" {
+	if network == "" || network == "raw" {
+		// "raw" is not an xray transport; it means plain TCP.
 		network = "tcp"
 	}
 	security := p.Security
@@ -596,16 +686,41 @@ func buildXrayStreamSettings(p ParsedProxy) map[string]interface{} {
 		"security": security,
 	}
 
-	if network == "ws" {
+	// hostHeader is the HTTP host header for ws/xhttp transports; it often
+	// differs from the TLS SNI and subscriptions set it via the host param.
+	hostHeader := p.HostHeader
+	if hostHeader == "" {
+		hostHeader = p.SNI
+	}
+
+	switch network {
+	case "ws":
 		wsSettings := map[string]interface{}{
 			"path": p.Path,
 		}
-		if p.SNI != "" {
+		if hostHeader != "" {
 			wsSettings["headers"] = map[string]interface{}{
-				"Host": p.SNI,
+				"Host": hostHeader,
 			}
 		}
 		settings["wsSettings"] = wsSettings
+	case "grpc":
+		if p.Path != "" {
+			settings["grpcSettings"] = map[string]interface{}{
+				"serviceName": p.Path,
+			}
+		}
+	case "xhttp":
+		xhttpSettings := map[string]interface{}{}
+		if p.Path != "" {
+			xhttpSettings["path"] = p.Path
+		}
+		if hostHeader != "" {
+			xhttpSettings["host"] = hostHeader
+		}
+		if len(xhttpSettings) > 0 {
+			settings["xhttpSettings"] = xhttpSettings
+		}
 	}
 
 	if security == "tls" || security == "reality" {
@@ -613,14 +728,25 @@ func buildXrayStreamSettings(p ParsedProxy) map[string]interface{} {
 		if sni == "" {
 			sni = p.Host
 		}
+		fingerprint := p.Fingerprint
+		if fingerprint == "" {
+			fingerprint = "chrome"
+		}
 		if security == "tls" {
-			settings["tlsSettings"] = map[string]interface{}{
+			tlsSettings := map[string]interface{}{
 				"serverName": sni,
 			}
+			if p.Fingerprint != "" {
+				tlsSettings["fingerprint"] = fingerprint
+			}
+			if p.ALPN != "" {
+				tlsSettings["alpn"] = strings.Split(p.ALPN, ",")
+			}
+			settings["tlsSettings"] = tlsSettings
 		} else if security == "reality" {
 			realitySettings := map[string]interface{}{
 				"serverName":  sni,
-				"fingerprint": "chrome",
+				"fingerprint": fingerprint,
 			}
 			if p.PublicKey != "" {
 				realitySettings["publicKey"] = p.PublicKey
@@ -738,6 +864,7 @@ func testXrayBatch(proxies []ParsedProxy, indices []int, results []TestResult) {
 		return
 	}
 
+	flat := xrayNeedsFlatFormat(xrayBin)
 	instances := make([]*xrayInstance, len(proxies))
 	var startWg sync.WaitGroup
 	startSem := make(chan struct{}, xrayStartLimit)
@@ -748,7 +875,7 @@ func testXrayBatch(proxies []ParsedProxy, indices []int, results []TestResult) {
 		go func(i int, p ParsedProxy) {
 			defer func() { <-startSem; startWg.Done() }()
 			socksPort := nextSocksPort()
-			config := buildXrayConfig(p, socksPort)
+			config := buildXrayConfig(p, socksPort, flat)
 			configJSON, _ := json.Marshal(config)
 			configPath := filepath.Join(os.TempDir(), fmt.Sprintf("xray_%d_%d.json", time.Now().UnixNano(), socksPort))
 			os.WriteFile(configPath, configJSON, 0644)
@@ -888,6 +1015,9 @@ func basicTest(p ParsedProxy) (bool, int64) {
 		if sni == "" {
 			sni = p.Host
 		}
+		// Bound the handshake: servers that accept TCP but never answer
+		// (tar-pits) would otherwise block this goroutine indefinitely.
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
 		tlsConn := tls.Client(conn, &tls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: true,

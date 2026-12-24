@@ -72,7 +72,7 @@ func TestBuildXrayStreamSettingsDefaults(t *testing.T) {
 		Port:     443,
 		Method:   "aes-256-gcm",
 		Password: "secret",
-	}, 19999)
+	}, 19999, false)
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
